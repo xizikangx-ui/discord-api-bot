@@ -298,10 +298,11 @@ async function validatePage(body, scope, source, lookup) {
 // Only single-message reads may overlap. A queued page or probe is a FIFO
 // barrier: drain the active reads first, then give it exclusive access.
 function createBulesQueue(setting) {
-  const raw = String(setting ?? '').trim() || '5';
+  const raw = String(setting ?? '').trim() || '4';
   const cap = /^[1-5]$/.test(raw) ? Number(raw) : 1;
   const waiting = [];
   let active = 0, exclusive = false, limit = 1, generation = 0;
+  let recoveryLimit = cap, successes = 0;
 
   function pump() {
     while (waiting.length && !exclusive && active < limit) {
@@ -338,15 +339,27 @@ function createBulesQueue(setting) {
     });
   }
 
-  function observe(header, started) {
+  function throttle() {
+    generation++;
+    successes = 0;
+    recoveryLimit = limit = 1;
+  }
+
+  function observe(header, started, single) {
     const advertised = /^[1-5]$/.test(header ?? '') ? Math.min(Number(header),cap) : 1;
     // Late successes from before a downgrade or a 429 cannot reopen the gate.
     if (advertised > limit && started !== generation) return;
     if (advertised < limit || !header) generation++;
-    limit = advertised;
+    if (single && started === generation && advertised > recoveryLimit) {
+      if (++successes >= 20) {
+        recoveryLimit++;
+        successes = 0;
+      }
+    }
+    limit = Math.min(advertised,recoveryLimit);
   }
 
-  return {enqueue,observe,get limit(){return limit;},get generation(){return generation;}};
+  return {enqueue,observe,throttle,get limit(){return limit;},get generation(){return generation;}};
 }
 
 /**
@@ -399,6 +412,16 @@ function createSearch({
     const until = performance.now() + ms;
     source.cooldownUntil = Math.max(source.cooldownUntil, until);
     if (shared) rotationCooldownUntil = Math.max(rotationCooldownUntil, until);
+  }
+
+  function noteBulesLimit(source, ms, busy) {
+    const until = performance.now() + ms;
+    // A short, late gateway_busy reply must not relabel a longer rate limit.
+    if (until >= (source.rateUntil ?? 0)) {
+      source.rateUntil = until;
+      source.busy = busy;
+    }
+    source.cooldownUntil = Math.max(source.cooldownUntil,until);
   }
 
   function enqueue(source, signal, task) {
@@ -465,8 +488,12 @@ function createSearch({
     if (native) {
       onQuota(readQuota(response));
     } else {
-      coolDown(source, headerDelay(response.headers), shared);
-      if (source === sources[1] && response.status === 429) bules.observe(null,generation);
+      const delay = headerDelay(response.headers);
+      coolDown(source, delay, shared);
+      if (source === sources[1] && response.status === 429) {
+        bules.throttle();
+        noteBulesLimit(source, delay, response.headers.get('x-proxy-error-code') === 'gateway_busy');
+      }
     }
     if (response.headers.get('x-proxy-partial')?.toLowerCase() === 'true') {
       void response.body?.cancel?.().catch(() => {});
@@ -481,12 +508,16 @@ function createSearch({
     try {
       body = await abortable(response.json(), signal);
     } catch {
-      return { code: code ?? (signal.aborted ? 'NETWORK' : 'PROTOCOL') };
+      return { code: code ?? (signal.aborted ? 'NETWORK' : 'PROTOCOL'),
+        busy:response.headers.get('x-proxy-error-code') === 'gateway_busy' };
     }
     const result = { body, code: code ?? responseCode(response.status, body) };
+    if (source === sources[1] && code === 'RATE') {
+      result.busy = response.headers.get('x-proxy-error-code') === 'gateway_busy' || body?.error === 'gateway_busy';
+    }
     if (source === sources[1] && !result.code) {
       const header = response.headers.get('x-qa-reply-concurrency');
-      result.confirm = () => bules.observe(header,generation);
+      result.confirm = () => bules.observe(header,generation,!query);
     }
     return result;
   }
@@ -498,18 +529,27 @@ function createSearch({
     return source === sources[0] ? run() : enqueue(sources[0], signal, run);
   }
 
-  async function withRetries(source, signal, request, shared = false, single = false) {
+  async function withRetries(source, signal, request, shared = false, single = false, onRateWait) {
     const pooled = single && source === sources[1];
+    // The collector opts into extended waits. Probes and page requests
+    // retain their existing short retry budget.
+    const recover = pooled && typeof onRateWait === 'function';
     let attempt = 0;
+    let rateBackoff = Math.max(1, retryBaseMs);
     const once = async admitted => {
       // Recheck after every await. A sibling can receive a 429 between
       // admission and dispatch, invalidating a previously granted slot.
       for (;;) {
         const until = shared ? Math.max(source.cooldownUntil, rotationCooldownUntil) : source.cooldownUntil;
-        const remaining = Math.ceil(until - performance.now());
+        const now = performance.now();
+        const remaining = Math.ceil(until - now);
         if (remaining <= 0) break;
-        if (remaining > maxCooldownMs) throw failure('COOLDOWN', source.name);
-        await sleep(remaining, undefined, {signal});
+        if (recover && source.rateUntil > now) {
+          onRateWait({until:Date.now()+remaining, busy:source.busy});
+        } else if (remaining > maxCooldownMs) throw failure('COOLDOWN', source.name);
+        // Recheck long waits in chunks. Node otherwise reduces an overflowing
+        // timer to 1 ms. Never shorten the actual server deadline.
+        await sleep(Math.min(remaining, 60_000), undefined, {signal});
       }
       if (signal.aborted) throw failure('ABORTED');
       if (pooled && admitted !== bules.generation) return null;
@@ -518,6 +558,13 @@ function createSearch({
       if (signal.aborted) throw failure('ABORTED');
       if (!result.code) return result;
       if (!['INDEX', 'RATE', 'NETWORK', 'SERVER'].includes(result.code)) throw failure(result.code, source.name);
+      if (recover && result.code === 'RATE') {
+        // Only the locally chosen interval is capped. A 429 never consumes
+        // network retries and the caller can abort even during a long wait.
+        noteBulesLimit(source, Math.max(seconds(result.body?.retry_after) ?? 0, rateBackoff), result.busy);
+        rateBackoff = Math.min(60_000, rateBackoff * 2);
+        return null;
+      }
       coolDown(source, Math.max(seconds(result.body?.retry_after) ?? 0, result.delay ?? 0, retryBaseMs * 2 ** attempt), shared);
       if (++attempt === maxAttempts) throw failure(result.code, source.name);
       return null;
@@ -657,7 +704,7 @@ function createSearch({
         const body = validateMessage(result.body, { guildId, channelId, messageId }, source);
         result.confirm?.();
         return { body };
-      }, false, true);
+      }, false, true, input.onRateWait);
       return await (source === 'bules' ? read() : enqueue(target,signal,read));
     } catch (error) {
       const reason = signal.aborted ? 'ABORTED' : Object.keys(REASONS).find(

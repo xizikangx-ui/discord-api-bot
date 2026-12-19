@@ -236,6 +236,21 @@ test('running progress distinguishes reuse, original lookups and the current lay
   assert.doesNotMatch(replyProgress({state:'done',replies}),/还剩约|复用|获取失败/);
 });
 
+test('Bules cooldown explains the wait without a misleading ETA or stale final notice',()=>{
+  const replies={level:1,resolved:260,total:538,cached:0,embedded:0,missing:2,lookups:{bules:260},rate:2,
+    bulesWait:{busy:true,until:Date.now()+35000}};
+  const running=()=>replyProgress({state:'running',replies});
+  assert.match(running(),/260\/538（2 条获取失败）/);
+  assert.match(running(),/Bules 网关繁忙，<t:\d+:R>自动重试/);
+  assert.doesNotMatch(running(),/还剩约/);
+  replies.bulesWait.busy=false;
+  assert.match(running(),/Bules 触发限流/);
+  assert.doesNotMatch(replyProgress({state:'done',replies}),/自动重试/);
+  replies.bulesWait.until=Date.now()-1;
+  assert.doesNotMatch(running(),/自动重试/);
+  assert.match(running(),/还剩约/);
+});
+
 test('legacy reference IDs must pass a fresh root check before any expansion',async t=>{
   const {store}=fixture(t);
   const job={id:'legacy',userId:user,index:0,count:0,scopes:[{channelId:parent}]};
@@ -283,6 +298,31 @@ test('only a verified public thread can supply reply text even when a gateway re
   assert.equal(job.state,'done');
   assert.match(sent[0],/原文不可用/);
   assert.doesNotMatch(sent[0],/hidden-text/);
+});
+
+test('withdrawing an application during a Bules rate wait releases the next job', {timeout:3000}, async t=>{
+  const {store,guild}=fixture(t);
+  store.configure({auto:true});
+  const waiting=Promise.withResolvers(), published=[];
+  const search=createSearch({env:{QA_BULES_URL:'https://bules.invalid',QA_BULES_KEY:'offline'},
+    fetchImpl:async()=>Response.json({retry_after:600},{status:429})});
+  const queue=createQueue({store,guild,owner,
+    search:{...search,page:async({userId,before})=>({messages:userId===user && !before?[msg(10,7)]:[]})},
+    delivery:{begin:async()=>{},canReadReplies:async()=>true,
+      update:async job=>{if(job.replies?.bulesWait)waiting.resolve();},
+      publish:async job=>{published.push(job.id);}}});
+  t.after(()=>queue.stop());
+  const app={applicationId:'withdrawn',userId:user,messageId:mid(500),roleId:mid(501),decision:'待审核'};
+  const first=await queue.accept(app);
+  const next=queue.manual(owner,owner);
+  await waiting.promise;
+  assert.equal(next.state,'queued');
+  await queue.accept({...app,decision:'已结束'});
+  await queue.idle();
+  assert.equal(first.state,'cancelled');
+  assert.equal(first.count,1);
+  assert.equal(next.state,'done');
+  assert.deepEqual(published,[next.id]);
 });
 
 test('cancellation ignores late original messages, then resumes from the persisted reply cache',async t=>{
